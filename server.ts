@@ -115,29 +115,48 @@ const planSchema = {
   required: ["destination", "pace", "days", "tips"],
 };
 
-async function runWithRetry<T>(fn: () => Promise<T>): Promise<T> {
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastError = err;
-      const message = err instanceof Error ? err.message : String(err);
-      const status =
-        typeof err === "object" && err !== null && "status" in err
-          ? Number((err as { status?: unknown }).status)
-          : 0;
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  buildRequest: (model: string) => Parameters<typeof ai.models.generateContent>[0]
+) {
+  const primary = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+  const fallback = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.1-flash-lite";
+  const models = Array.from(new Set([primary, fallback].filter(Boolean)));
 
-      if (status === 400 || status === 403 || status === 404) {
+  let lastError: unknown = null;
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await ai.models.generateContent(buildRequest(model));
+      } catch (err: unknown) {
+        lastError = err;
+        const message = err instanceof Error ? err.message : String(err);
+        const status =
+          typeof err === "object" && err !== null && "status" in err
+            ? Number((err as { status?: unknown }).status)
+            : 0;
+
+        if (status === 400 || status === 403) {
+          throw err;
+        }
+
+        const isTransient =
+          status === 503 ||
+          status === 429 ||
+          message.includes("503") ||
+          message.includes("UNAVAILABLE") ||
+          message.includes("high demand");
+
+        if (isTransient && attempt < 2) {
+          await sleep(1200 * (attempt + 1));
+          continue;
+        }
         break;
       }
-      if (attempt < 2 && (status === 503 || status === 429 || message.includes("503"))) {
-        await sleep(1200 * (attempt + 1));
-        continue;
-      }
-      break;
     }
   }
+
   throw lastError;
 }
 
@@ -152,7 +171,7 @@ function sendGeminiError(res: express.Response, lastError: unknown) {
   if (errStatus === 403 || errStatus === 400) {
     res.status(errStatus).json({
       error:
-        "The Gemini API key was rejected or invalid. Please verify it in Settings > Secrets.",
+        "The Gemini API key was rejected or invalid. Please verify it in Settings > Secrets (or your local .env).",
     });
     return;
   }
@@ -160,6 +179,19 @@ function sendGeminiError(res: express.Response, lastError: unknown) {
   if (errStatus === 429) {
     res.status(429).json({
       error: "Rate limit reached. Please wait a moment and try again.",
+    });
+    return;
+  }
+
+  if (
+    errStatus === 503 ||
+    errMessage.includes("503") ||
+    errMessage.includes("UNAVAILABLE") ||
+    errMessage.includes("high demand")
+  ) {
+    res.status(503).json({
+      error:
+        "The AI model is temporarily experiencing high demand. Please click Plan my trip again in a few seconds.",
     });
     return;
   }
@@ -213,7 +245,6 @@ async function startServer() {
           : "3 to 4 well-paced stops";
 
     const ai = createAiClient();
-    const model = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
 
     const prompt = `Plan a practical, geographically clustered ${dayCount}-day trip to ${trimmedDestination} with a total budget of ${budgetNum} USD and a "${validPace}" pace (${stopsPerDayHint} per day).
 ${trimmedPrefs ? `Traveler preferences & vibe: "${trimmedPrefs}"` : ""}
@@ -226,24 +257,23 @@ Rules:
 6. Set "locked": false on all initial stops.`;
 
     try {
-      const parsed = await runWithRetry(async () => {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: "application/json",
-            responseSchema: planSchema,
-          },
-        });
-        const text = (response.text ?? "").trim();
-        if (!text) throw new Error("Empty response received from Gemini.");
-        const data = JSON.parse(text);
-        if (!Array.isArray(data.days) || data.days.length === 0) {
-          throw new Error("Unexpected itinerary format.");
-        }
-        return data;
-      });
+      const response = await generateWithFallback(ai, (model) => ({
+        model,
+        contents: prompt,
+        config: {
+          ...(model.startsWith("gemini-4")
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: "application/json",
+          responseSchema: planSchema,
+        },
+      }));
+      const text = (response.text ?? "").trim();
+      if (!text) throw new Error("Empty response received from Gemini.");
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed.days) || parsed.days.length === 0) {
+        throw new Error("Unexpected itinerary format.");
+      }
 
       res.json(parsed);
     } catch (err) {
@@ -270,7 +300,6 @@ Rules:
     }
 
     const ai = createAiClient();
-    const model = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
 
     const prompt = `You are refining an existing travel itinerary for ${plan.destination} (budget: $${budget} USD).
 User change request: "${trimmedInstruction}"
@@ -284,35 +313,34 @@ CRITICAL RULES:
 3. Provide a clear, 1-sentence "changeSummary" summarizing exactly what was updated.`;
 
     try {
-      const result = await runWithRetry(async () => {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                changeSummary: {
-                  type: Type.STRING,
-                  description:
-                    "1-sentence summary of the specific edits made to the itinerary.",
-                },
-                plan: planSchema,
+      const response = await generateWithFallback(ai, (model) => ({
+        model,
+        contents: prompt,
+        config: {
+          ...(model.startsWith("gemini-4")
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              changeSummary: {
+                type: Type.STRING,
+                description:
+                  "1-sentence summary of the specific edits made to the itinerary.",
               },
-              required: ["changeSummary", "plan"],
+              plan: planSchema,
             },
+            required: ["changeSummary", "plan"],
           },
-        });
-        const text = (response.text ?? "").trim();
-        if (!text) throw new Error("Empty response received from Gemini.");
-        const data = JSON.parse(text);
-        if (!data.plan || !Array.isArray(data.plan.days)) {
-          throw new Error("Unexpected refinement format.");
-        }
-        return data;
-      });
+        },
+      }));
+      const text = (response.text ?? "").trim();
+      if (!text) throw new Error("Empty response received from Gemini.");
+      const result = JSON.parse(text);
+      if (!result.plan || !Array.isArray(result.plan.days)) {
+        throw new Error("Unexpected refinement format.");
+      }
 
       res.json(result);
     } catch (err) {
