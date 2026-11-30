@@ -1,0 +1,6 @@
+{
+  "name": "AI Travel Planner",
+  "description": "Plan day-by-day travel itineraries by destination and budget, explore places on an interactive OpenStreetMap map, and save trips locally.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
